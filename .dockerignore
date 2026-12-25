@@ -1,0 +1,8 @@
+.git
+.gitignore
+*.deb
+*.tar.gz*
+plurios-calamares-settings_*/
+Dockerfile
+.dockerignore
+README.md

@@ -1,6 +1,6 @@
-Package: CHANGE_NAME
+Package: plurios-calamares-settings
 Source: calamares-settings-ubuntu
-Version: CHANGE_VERSION
+Version: 1.0.3
 Architecture: all
 Maintainer: Fersho Uno <fersh0un0@gmail.com>
 Installed-Size: CHANGE_SIZE

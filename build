@@ -1,34 +1,199 @@
-#!/bin/bash
-# Author: @FershoUno <https://github.com/FershoUno>
+#!/usr/bin/env bash
+# Single entry point for PluriOS Calamares Settings.
+# Packages the existing DEBIAN/, etc/ and usr/ tree into a .deb using dpkg-deb
+# inside an Ubuntu 24.04 container (Docker or Podman). No compilation, no apt,
+# no host modification.
 
-if [ "$(id -u)" -ne 0 ]; then
-  echo "This script must be run as root."
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+IMAGE_NAME="plurios-calamares-settings-builder:noble"
+ENGINE=""
+NO_CACHE=0
+CONTAINER_NAME=""
+
+usage() {
+  cat <<'EOF'
+Usage: ./build [--engine docker|podman] [--no-cache] [--help]
+
+Packages PluriOS Calamares settings into a Debian .deb inside an Ubuntu 24.04
+container. The resulting .deb is placed directly in the repository root.
+
+Options:
+  --engine ENGINE   Container engine: docker or podman (default: docker,
+                    falling back to podman if docker is unavailable)
+  --no-cache        Rebuild the container image without layer cache
+  -h, --help        Show this help
+
+Examples:
+  ./build --engine docker
+  ./build --engine podman
+  ./build
+EOF
+}
+
+cleanup() {
+  local rc=$?
+  if [[ -n "$CONTAINER_NAME" && -n "$ENGINE" ]]; then
+    if "$ENGINE" container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+      "$ENGINE" rm -f -- "$CONTAINER_NAME" >/dev/null || true
+    fi
+    CONTAINER_NAME=""
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+die() {
+  echo "ERROR: $*" >&2
   exit 1
+}
+
+run_inside_container() {
+  local control pkg_name pkg_version pkg_arch pkg_deb
+  local workdir pkg_dir pkg_size tmp_dest
+
+  command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb is required inside the container"
+
+  for dir in DEBIAN etc usr; do
+    [[ -d "/repo/$dir" ]] || die "expected source directory missing: /repo/$dir"
+  done
+  [[ -f /repo/DEBIAN/control ]] || die "missing /repo/DEBIAN/control"
+
+  control="/repo/DEBIAN/control"
+  pkg_name="$(awk -F': *' '/^Package:/{print $2; exit}' "$control")"
+  pkg_version="$(awk -F': *' '/^Version:/{print $2; exit}' "$control")"
+  pkg_arch="$(awk -F': *' '/^Architecture:/{print $2; exit}' "$control")"
+  [[ -n "$pkg_name" && -n "$pkg_version" && -n "$pkg_arch" ]] || \
+    die "Package, Version and Architecture must be defined in DEBIAN/control"
+  [[ "$pkg_name" != *CHANGE_* && "$pkg_version" != *CHANGE_* && "$pkg_arch" != *CHANGE_* ]] || \
+    die "DEBIAN/control contains unresolved placeholders"
+
+  pkg_deb="${pkg_name}_${pkg_version}_${pkg_arch}.deb"
+
+  workdir="$(mktemp -d /tmp/plurios-build.XXXXXX)"
+  pkg_dir="${workdir}/${pkg_name}_${pkg_version}_${pkg_arch}"
+  mkdir -p -- "$pkg_dir"
+
+  cp -a -- /repo/DEBIAN "$pkg_dir/"
+  cp -a -- /repo/etc "$pkg_dir/"
+  cp -a -- /repo/usr "$pkg_dir/"
+
+  pkg_size="$(du -ks --exclude=DEBIAN "$pkg_dir/" | awk '{print $1}')"
+
+  # Installed-Size is computed from the staged tree (excluding DEBIAN/).
+  sed -i "s/CHANGE_SIZE/$pkg_size/g" "$pkg_dir/DEBIAN/control"
+  # Backward compat if control still uses placeholders.
+  sed -i "s/CHANGE_NAME/$pkg_name/g" "$pkg_dir/DEBIAN/control"
+  sed -i "s/CHANGE_VERSION/$pkg_version/g" "$pkg_dir/DEBIAN/control"
+  if [[ -f "$pkg_dir/usr/share/applications/plurios-calamares.desktop" ]]; then
+    sed -i "s/CHANGE_VERSION/$pkg_version/g" "$pkg_dir/usr/share/applications/plurios-calamares.desktop"
+  fi
+
+  dpkg-deb --build --root-owner-group "$pkg_dir" "${workdir}/${pkg_deb}"
+  [[ -s "${workdir}/${pkg_deb}" ]] || die "generated package is missing or empty"
+
+  dpkg-deb --info "${workdir}/${pkg_deb}"
+  echo "---"
+  dpkg-deb --contents "${workdir}/${pkg_deb}"
+
+  # Replace only the exact target package name, atomically.
+  tmp_dest="$(mktemp -- "/repo/.${pkg_deb}.tmp.XXXXXX")"
+  cp -- "${workdir}/${pkg_deb}" "$tmp_dest"
+  chmod 0644 -- "$tmp_dest"
+  mv -f -- "$tmp_dest" "/repo/${pkg_deb}"
+  rm -rf -- "$workdir"
+
+  echo "OK: package written to /repo/${pkg_deb}"
+}
+
+detect_engine() {
+  local candidate
+  if [[ -n "$ENGINE" ]]; then
+    command -v "$ENGINE" >/dev/null 2>&1 || die "'$ENGINE' is not installed"
+    "$ENGINE" info >/dev/null 2>&1 || die "'$ENGINE' is not usable by the current user (daemon/socket or rootless setup). Check rootless configuration; sudo is not used."
+  else
+    for candidate in docker podman; do
+      if command -v "$candidate" >/dev/null 2>&1 && "$candidate" info >/dev/null 2>&1; then
+        ENGINE="$candidate"
+        break
+      fi
+    done
+    [[ -n "$ENGINE" ]] || die "no working container engine found (docker or podman). Install one and ensure rootless access works without sudo."
+  fi
+  echo "Using container engine: $ENGINE"
+}
+
+run_on_host() {
+  local -a build_flags=()
+  local -a engine_flags=()
+  local host_uid host_gid pkg_name pkg_version pkg_arch pkg_deb artifact
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --engine)
+        [[ $# -ge 2 ]] || die "--engine requires an argument"
+        ENGINE="$2"
+        [[ "$ENGINE" == "docker" || "$ENGINE" == "podman" ]] || die "unsupported engine '$ENGINE' (use docker or podman)"
+        shift 2 ;;
+      --no-cache) NO_CACHE=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+  done
+
+  [[ -f "$SCRIPT_DIR/Dockerfile" ]] || die "missing Dockerfile in $SCRIPT_DIR"
+  [[ -f "$SCRIPT_DIR/DEBIAN/control" ]] || die "missing DEBIAN/control in $SCRIPT_DIR"
+  [[ -d "$SCRIPT_DIR/etc" && -d "$SCRIPT_DIR/usr" ]] || die "expected etc/ and usr/ directories in $SCRIPT_DIR"
+  [[ -w "$SCRIPT_DIR" ]] || die "repository root is not writable: $SCRIPT_DIR"
+
+  pkg_name="$(awk -F': *' '/^Package:/{print $2; exit}' "$SCRIPT_DIR/DEBIAN/control")"
+  pkg_version="$(awk -F': *' '/^Version:/{print $2; exit}' "$SCRIPT_DIR/DEBIAN/control")"
+  pkg_arch="$(awk -F': *' '/^Architecture:/{print $2; exit}' "$SCRIPT_DIR/DEBIAN/control")"
+  [[ -n "$pkg_name" && -n "$pkg_version" && -n "$pkg_arch" ]] || \
+    die "Package, Version and Architecture must be defined in DEBIAN/control"
+  pkg_deb="${pkg_name}_${pkg_version}_${pkg_arch}.deb"
+
+  detect_engine
+
+  if [[ "$NO_CACHE" -eq 1 ]]; then
+    build_flags=(--no-cache)
+  fi
+  echo "Building builder image $IMAGE_NAME with $ENGINE..."
+  "$ENGINE" build "${build_flags[@]}" --tag "$IMAGE_NAME" "$SCRIPT_DIR"
+
+  host_uid="$(id -u)"
+  host_gid="$(id -g)"
+  CONTAINER_NAME="plurios-calamares-build-$$-$(date +%s)"
+
+  if [[ "$ENGINE" == "podman" ]]; then
+    engine_flags=(--userns=keep-id)
+  fi
+
+  echo "Packaging $pkg_deb (uid=$host_uid gid=$host_gid)..."
+  "$ENGINE" run \
+    --rm \
+    --name "$CONTAINER_NAME" \
+    --network none \
+    --cap-drop ALL \
+    --security-opt no-new-privileges \
+    --user "${host_uid}:${host_gid}" \
+    --env PLURIOS_BUILD_IN_CONTAINER=1 \
+    --volume "$SCRIPT_DIR:/repo:rw" \
+    "${engine_flags[@]}" \
+    "$IMAGE_NAME" /repo/build
+
+  artifact="$SCRIPT_DIR/$pkg_deb"
+  [[ -s "$artifact" ]] || die "expected package was not generated in the repository root: $artifact"
+  stat -c '%a %U:%G %s bytes %n' "$artifact"
+  echo "Build complete: $artifact"
+}
+
+if [[ "${PLURIOS_BUILD_IN_CONTAINER:-0}" == "1" ]]; then
+  run_inside_container
+else
+  run_on_host "$@"
 fi
-
-NAME="plurios-calamares-settings"
-VERSION="1.0.3"
-ARCH="all"
-
-rm -rf *.deb *.tar.gz ${NAME}*${ARCH}* "${NAME}" 2>/dev/null
-
-DIR_PACKAGE="${NAME}_${VERSION}_${ARCH}"
-
-mkdir -p $DIR_PACKAGE
-
-cp -r DEBIAN $DIR_PACKAGE/
-cp -r etc/ $DIR_PACKAGE/
-cp -r usr/ $DIR_PACKAGE/
-
-PACKAGE_SIZE=$(du -ks --exclude=DEBIAN "$DIR_PACKAGE/" | awk '{print $1}')
-
-sed -i "s/CHANGE_NAME/$NAME/g" "$DIR_PACKAGE/DEBIAN/control"
-sed -i "s/CHANGE_VERSION/$VERSION/g" "$DIR_PACKAGE/DEBIAN/control"
-sed -i "s/CHANGE_VERSION/$VERSION/g" "$DIR_PACKAGE/usr/share/applications/plurios-calamares.desktop"
-sed -i "s/CHANGE_SIZE/$PACKAGE_SIZE/g" "$DIR_PACKAGE/DEBIAN/control"
-
-chown -R root:root $DIR_PACKAGE/
-
-dpkg-deb --build $DIR_PACKAGE/
-
-chown -R $SUDO_USER:$SUDO_USER $DIR_PACKAGE
